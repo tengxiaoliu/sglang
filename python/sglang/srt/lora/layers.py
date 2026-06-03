@@ -14,6 +14,7 @@ from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -399,6 +400,72 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
         return B[start_idx:end_idx, :]
 
 
+class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
+    def __init__(
+        self,
+        base_layer: ReplicatedLinear,
+        lora_backend: BaseLoRABackend,
+        output_sizes: Optional[list[int]] = None,
+    ) -> None:
+        super().__init__(base_layer, lora_backend)
+        if output_sizes is None:
+            output_sizes = [self.base_layer.output_size]
+
+        self.output_sizes = output_sizes
+        offsets = [0]
+        for output_size in output_sizes:
+            offsets.append(offsets[-1] + output_size)
+
+        self.output_offset = torch.tensor(
+            offsets,
+            dtype=torch.int32,
+            device=next(self.base_layer.parameters()).device,
+        )
+        self.output_offset_cpu = self.output_offset.cpu()
+        self.max_out_dim = max(output_sizes)
+
+    def set_lora_info(self, A_buffer: torch.Tensor, B_buffer: torch.Tensor):
+        self.set_lora = True
+        self.A_buffer = A_buffer
+        self.B_buffer = B_buffer
+
+    def apply_lora(self, base_output: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        if len(self.output_sizes) == 1:
+            lora_a_output = self.lora_backend.run_lora_a_sgemm(x, self.A_buffer)
+            return self.lora_backend.run_lora_b_sgemm(
+                x=lora_a_output,
+                weights=self.B_buffer,
+                output_offset=self.output_offset,
+                base_output=base_output,
+            )
+
+        return self.lora_backend.run_stacked_lora(
+            x=x,
+            lora_a=self.A_buffer,
+            lora_b=self.B_buffer,
+            output_offset=self.output_offset,
+            output_offset_cpu=self.output_offset_cpu,
+            max_out_dim=self.max_out_dim,
+            base_output=base_output,
+        )
+
+    def forward(self, input_: torch.Tensor):
+        bias = self.base_layer.bias if not self.base_layer.skip_bias_add else None
+        output = self.base_layer.quant_method.apply(self.base_layer, input_, bias)
+
+        if self.set_lora:
+            output = self.apply_lora(output, input_)
+
+        output_bias = self.base_layer.bias if self.base_layer.skip_bias_add else None
+        return output, output_bias
+
+    def slice_lora_a_weights(self, A: torch.Tensor, tp_rank: int):
+        return A
+
+    def slice_lora_b_weights(self, B: torch.Tensor, tp_rank: int):
+        return B
+
+
 class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
     def __init__(
         self,
@@ -721,21 +788,74 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
         # initialize triton_lora moe runner for batches with lora enabled
         from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
-        from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+
+        runner_backend = base_layer.quant_method.runner.runner_backend
+        if not runner_backend.is_triton():
+            raise NotImplementedError(
+                "MoE LoRA currently requires the Triton MoE runner backend. "
+                "Please set --moe-runner-backend triton."
+            )
 
         self._lora_runner = MoeRunner(
-            base_layer.quant_method.runner.runner_backend,
+            runner_backend,
             base_layer.moe_runner_config,
             lora_enabled=True,
         )
 
         # Pre-compute quant info for efficiency (weights don't change during inference)
-        self._quant_info = TritonMoeQuantInfo(
+        self._quant_info = self._build_quant_info(base_layer)
+
+    def _build_quant_info(self, base_layer: FusedMoE):
+        from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+
+        quant_info = TritonMoeQuantInfo(
             w13_weight=base_layer.w13_weight,
             w2_weight=base_layer.w2_weight,
             b13=getattr(base_layer, "w13_weight_bias", None),
             b2=getattr(base_layer, "w2_weight_bias", None),
         )
+
+        fp8_dtypes = {
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        }
+        if hasattr(torch, "float8_e4m3fnuz"):
+            fp8_dtypes.add(torch.float8_e4m3fnuz)
+
+        if base_layer.w13_weight.dtype in fp8_dtypes:
+            quant_method = base_layer.quant_method
+            quant_config = getattr(quant_method, "quant_config", None)
+            block_shape = (
+                getattr(quant_config, "weight_block_size", None)
+                or getattr(quant_method, "weight_block_size", None)
+            )
+            block_quant = bool(getattr(quant_method, "block_quant", False))
+
+            def get_scale(prefix: str):
+                names = (
+                    (f"{prefix}_weight_scale_inv", f"{prefix}_weight_scale")
+                    if block_quant
+                    else (f"{prefix}_weight_scale", f"{prefix}_weight_scale_inv")
+                )
+                for name in names:
+                    scale = getattr(base_layer, name, None)
+                    if scale is not None:
+                        return scale
+                return None
+
+            weight_quant = getattr(quant_method, "weight_quant", None)
+            strategy = getattr(weight_quant, "strategy", None)
+            quant_info.use_fp8_w8a8 = True
+            quant_info.per_channel_quant = (
+                getattr(strategy, "name", strategy) == "CHANNEL"
+            )
+            quant_info.w13_scale = get_scale("w13")
+            quant_info.w2_scale = get_scale("w2")
+            quant_info.a13_scale = getattr(base_layer, "w13_input_scale", None)
+            quant_info.a2_scale = getattr(base_layer, "w2_input_scale", None)
+            quant_info.block_shape = block_shape
+
+        return quant_info
 
     def set_lora_info(
         self,
@@ -933,9 +1053,43 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         return B
 
 
+def _get_replicated_output_sizes(
+    layer: ReplicatedLinear,
+    module_name: Optional[str],
+    model_config,
+) -> Optional[list[int]]:
+    if not module_name or not module_name.endswith("fused_qkv_a_proj_with_mqa"):
+        return None
+
+    config = model_config.get_text_config() if hasattr(model_config, "get_text_config") else model_config
+    q_lora_rank = getattr(config, "q_lora_rank", None)
+    if q_lora_rank is None:
+        return None
+
+    kv_output_size = layer.output_size - q_lora_rank
+    if kv_output_size <= 0:
+        raise ValueError(
+            f"Invalid fused_qkv_a_proj_with_mqa output size: "
+            f"output_size={layer.output_size}, q_lora_rank={q_lora_rank}."
+        )
+    return [q_lora_rank, kv_output_size]
+
+
 def get_lora_layer(
-    layer: nn.Module, lora_backend: BaseLoRABackend
+    layer: nn.Module,
+    lora_backend: BaseLoRABackend,
+    module_name: Optional[str] = None,
+    model_config=None,
 ) -> BaseLayerWithLoRA:
+    if isinstance(layer, ReplicatedLinear):
+        return ReplicatedLinearWithLoRA(
+            layer,
+            lora_backend,
+            output_sizes=_get_replicated_output_sizes(
+                layer, module_name, model_config
+            ),
+        )
+
     supported_layer_types = {
         # the order matters
         FusedMoE: FusedMoEWithLoRA,

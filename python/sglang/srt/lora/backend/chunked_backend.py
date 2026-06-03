@@ -137,6 +137,33 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         )
         return lora_output
 
+    def run_stacked_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        output_offset: torch.Tensor,
+        max_out_dim: int,
+        base_output: torch.Tensor = None,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        num_slices = len(output_offset) - 1
+        lora_a_output = chunked_sgmv_lora_shrink_forward(
+            x=x,
+            weights=lora_a,
+            batch_info=self.batch_info,
+            num_slices=num_slices,
+        )
+        return chunked_sgmv_lora_expand_forward(
+            x=lora_a_output,
+            weights=lora_b,
+            batch_info=self.batch_info,
+            slice_offsets=output_offset,
+            max_slice_size=max_out_dim,
+            base_output=base_output,
+        )
+
     def run_gate_up_lora(
         self,
         x: torch.Tensor,
@@ -181,11 +208,7 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         Returns:
             The determined chunk size
         """
-        num_tokens = (
-            forward_batch.extend_num_tokens
-            if forward_batch.forward_mode.is_extend()
-            else forward_batch.batch_size
-        )
+        num_tokens = int(generate_sequence_lengths(forward_batch, device="cpu").sum())
         return self._determine_chunk_size_for_tokens(num_tokens)
 
     def _determine_chunk_size_for_tokens(self, num_tokens: int) -> int:

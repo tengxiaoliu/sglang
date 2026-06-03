@@ -1,9 +1,24 @@
 import logging
+from copy import copy
 
 from sglang.srt.server_args import ServerArgs, get_global_server_args
 from sglang.srt.utils.common import is_blackwell
 
 logger = logging.getLogger(__name__)
+
+
+def make_draft_server_args(
+    server_args: ServerArgs, disable_cuda_graph: bool
+) -> ServerArgs:
+    draft_server_args = copy(server_args)
+    draft_server_args.disable_cuda_graph = disable_cuda_graph
+
+    # LoRA adapters apply to the target model. Draft/MTP weights are loaded from
+    # their own checkpoint and should not initialize a second target LoRA manager.
+    draft_server_args.enable_lora = False
+    draft_server_args.enable_lora_overlap_loading = False
+    draft_server_args.lora_paths = []
+    return draft_server_args
 
 
 class DraftBackendFactory:

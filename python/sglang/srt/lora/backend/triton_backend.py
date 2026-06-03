@@ -13,6 +13,7 @@ from sglang.srt.lora.triton_ops import (
 )
 from sglang.srt.lora.utils import (
     LoRABatchInfo,
+    generate_sequence_lengths,
     get_lm_head_pruned_lens,
     merge_and_chunk_segments,
 )
@@ -103,6 +104,40 @@ class TritonLoRABackend(BaseLoRABackend):
         )
         return lora_output
 
+    def run_stacked_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        output_offset: torch.Tensor,
+        max_out_dim: int,
+        base_output: torch.Tensor = None,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        num_slices = len(output_offset) - 1
+        lora_a_output = sgemm_lora_a_fwd(
+            x, lora_a, self.batch_info, stack_num=num_slices
+        )
+
+        if base_output is None:
+            output = torch.zeros(
+                (x.shape[0], lora_b.shape[-2]), device=x.device, dtype=x.dtype
+            )
+        else:
+            output = base_output
+
+        offsets = output_offset.detach().cpu().tolist()
+        rank = lora_b.shape[-1]
+        for idx, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+            sgemm_lora_b_fwd(
+                lora_a_output[:, idx * rank : (idx + 1) * rank].contiguous(),
+                lora_b[:, start:end, :].contiguous(),
+                self.batch_info,
+                output[:, start:end],
+            )
+        return output
+
     def run_gate_up_lora(
         self,
         x: torch.Tensor,
@@ -190,17 +225,14 @@ class TritonLoRABackend(BaseLoRABackend):
             batch_info.bs = forward_batch.batch_size
             batch_info.num_segments = forward_batch.batch_size
         else:
-            max_len = (
+            if forward_batch.forward_mode.is_target_verify():
+                max_len = forward_batch.spec_info.draft_token_num
+            elif forward_batch.forward_mode.is_extend():
                 # Calculate max_len from the CPU copy to avoid D2H transfer.
-                max(forward_batch.extend_seq_lens_cpu)
-                if forward_batch.forward_mode.is_extend()
-                else 1
-            )
-            seg_lens = (
-                forward_batch.extend_seq_lens
-                if forward_batch.forward_mode.is_extend()
-                else torch.ones(bs, dtype=torch.int32, device=self.device)
-            )
+                max_len = max(forward_batch.extend_seq_lens_cpu)
+            else:
+                max_len = 1
+            seg_lens = generate_sequence_lengths(forward_batch, device=self.device)
             seg_indptr = torch.zeros((bs + 1,), dtype=torch.int32, device=self.device)
             seg_indptr[1:] = torch.cumsum(seg_lens, dim=0)
 

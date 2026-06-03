@@ -686,7 +686,12 @@ class LoRAManager:
 
     def set_lora_module(self, module_name, module):
         """Wrap any module (standard or MoE) with LoRA support."""
-        lora_module = get_lora_layer(module, self.lora_backend)
+        lora_module = get_lora_layer(
+            module,
+            self.lora_backend,
+            module_name=module_name,
+            model_config=self.base_hf_config,
+        )
         replace_submodule(self.base_model, module_name, lora_module)
         return lora_module
 

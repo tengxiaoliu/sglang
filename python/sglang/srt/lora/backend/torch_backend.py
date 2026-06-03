@@ -112,6 +112,39 @@ class TorchNativeLoRABackend(BaseLoRABackend):
 
         return output_tensor
 
+    def run_stacked_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        output_offset: torch.Tensor,
+        output_offset_cpu: torch.Tensor,
+        max_out_dim: int,
+        base_output: torch.Tensor = None,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        num_slices = len(output_offset_cpu) - 1
+        lora_a_output = sgemm_lora_a_fwd(
+            inputs=x,
+            weights=lora_a,
+            weight_indices=self.batch_info.weight_indices_cpu,
+            seg_len_tensor=self.batch_info.seg_lens_cpu,
+            lora_ranks=self.batch_info.lora_ranks_cpu,
+            scaling_tensor=self.batch_info.scalings_cpu,
+            num_slices=num_slices,
+        )
+
+        return sgemm_lora_b_fwd(
+            inputs=lora_a_output,
+            weights=lora_b,
+            weight_indices=self.batch_info.weight_indices_cpu,
+            seg_len_tensor=self.batch_info.seg_lens_cpu,
+            lora_ranks=self.batch_info.lora_ranks_cpu,
+            slice_offsets=output_offset_cpu,
+            base_output=base_output,
+        )
+
     def run_gate_up_lora(
         self,
         x: torch.Tensor,

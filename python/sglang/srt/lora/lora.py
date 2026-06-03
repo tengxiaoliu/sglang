@@ -137,6 +137,8 @@ class LoRAAdapter(nn.Module):
         for layer in self.layers:
             weight_names = list(layer.weights.keys())
             self.normalize_qkv_proj(weight_names, layer.weights)
+            weight_names = list(layer.weights.keys())
+            self.normalize_fused_qkv_a_proj_with_mqa(weight_names, layer.weights)
             self._rename_expert_w_to_proj(layer.weights)
             weight_names = list(layer.weights.keys())
             self.normalize_gate_up_proj(weight_names, layer.weights)
@@ -193,6 +195,27 @@ class LoRAAdapter(nn.Module):
                 if "lora_A" in weight_name:
                     weights[qkv_name] = weights[qkv_name].repeat(3, 1)
                 # else: no-op as LoRA B weight is already stacked.
+
+    def normalize_fused_qkv_a_proj_with_mqa(
+        self, weight_names: List[str], weights: Dict[str, torch.Tensor]
+    ):
+        for weight_name in weight_names:
+            if "q_a_proj" not in weight_name:
+                continue
+
+            kv_name = weight_name.replace("q_a_proj", "kv_a_proj_with_mqa")
+            fused_name = weight_name.replace(
+                "q_a_proj", "fused_qkv_a_proj_with_mqa"
+            )
+            if kv_name not in weights:
+                continue
+
+            cat_dim = weights[weight_name].dim() - 2
+            weights[fused_name] = torch.cat(
+                (weights[weight_name], weights[kv_name]), dim=cat_dim
+            )
+            weights.pop(weight_name)
+            weights.pop(kv_name)
 
     def _rename_expert_w_to_proj(self, weights: Dict[str, torch.Tensor]):
         """Rename w1 -> gate_proj, w3 -> up_proj, w2 -> down_proj so that

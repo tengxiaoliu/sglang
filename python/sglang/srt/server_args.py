@@ -6265,12 +6265,6 @@ class ServerArgs:
                     f"so --max-loaded-loras must be less than or equal to double --max-loras-per-batch: {max_loaded_loras_limit}"
                 )
 
-            # Validate compatibility with speculative decoding
-            if self.speculative_algorithm not in ["NGRAM", None]:
-                raise ValueError(
-                    "Currently LoRA is only compatible with NGRAM speculative decoding."
-                )
-
             # Parse lora_paths
             if isinstance(self.lora_paths, list):
                 lora_paths = self.lora_paths
@@ -6314,6 +6308,8 @@ class ServerArgs:
                     "Expected a list or a dictionary."
                 )
 
+            self._check_lora_speculative_compatibility()
+
             # Expand target modules
             if self.lora_target_modules:
                 self.lora_target_modules = set(self.lora_target_modules)
@@ -6344,6 +6340,36 @@ class ServerArgs:
                     16 <= self.max_lora_chunk_size <= 128
                     and (self.max_lora_chunk_size & (self.max_lora_chunk_size - 1)) == 0
                 ), "--max-lora-chunk-size must be a power of 2 between 16 and 128."
+
+    def _check_lora_speculative_compatibility(self):
+        if self.speculative_algorithm in ["NGRAM", None]:
+            return
+
+        if self.speculative_algorithm not in ["EAGLE", "NEXTN"]:
+            raise ValueError(
+                "Currently LoRA is only compatible with NGRAM speculative decoding, "
+                "or fixed single-adapter LoRA with NEXTN/EAGLE speculative decoding."
+            )
+
+        if (
+            len(self.lora_paths) == 1
+            and self.max_loras_per_batch == 1
+            and not self.enable_lora_overlap_loading
+            and not self.enable_multi_layer_eagle
+        ):
+            logger.warning(
+                "LoRA with NEXTN/EAGLE speculative decoding is enabled in "
+                "fixed single-adapter mode. This path is experimental and does "
+                "not support multi-LoRA batching."
+            )
+            return
+
+        raise ValueError(
+            "LoRA with NEXTN/EAGLE speculative decoding currently requires "
+            "fixed single-adapter mode: provide exactly one --lora-paths entry, "
+            "set --max-loras-per-batch=1, disable --enable-lora-overlap-loading, "
+            "and do not enable multi-layer EAGLE."
+        )
 
     def validate_buckets_rule(self, arg_name: str, buckets_rule: List[str]):
         if not buckets_rule:

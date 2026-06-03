@@ -3,6 +3,7 @@ from enum import Enum
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
 import torch
+from torch import nn
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils.hf_transformers_utils import AutoConfig
@@ -111,6 +112,15 @@ def get_hidden_dim(
             # For lm_head: input is hidden_size, output is vocab_size
             # if contain extra tokens will be added; otherwise is 0.
             return config.hidden_size, config.vocab_size + lora_added_vocab_size
+
+        module = find_lora_target_module(base_model, module_name, layer_idx)
+        if module is not None:
+            base_layer = getattr(module, "base_layer", module)
+            if all(
+                hasattr(base_layer, attr) for attr in ("input_size", "output_size")
+            ):
+                return base_layer.input_size, base_layer.output_size
+
         else:
             raise NotImplementedError(
                 "get_hidden_dim not implemented for " + module_name
@@ -142,6 +152,8 @@ def get_normalized_target_modules(
         "q_proj": "qkv_proj",
         "k_proj": "qkv_proj",
         "v_proj": "qkv_proj",
+        "q_a_proj": "fused_qkv_a_proj_with_mqa",
+        "kv_a_proj_with_mqa": "fused_qkv_a_proj_with_mqa",
         "gate_proj": "gate_up_proj",
         "up_proj": "gate_up_proj",
         "embed_tokens": "embed_tokens",
@@ -167,6 +179,7 @@ def get_stacked_multiply(module_name: str) -> int:
     """
     stacked_rank = {
         "qkv_proj": 3,
+        "fused_qkv_a_proj_with_mqa": 2,
         "gate_up_proj": 2,
         "gate_up_proj_moe": 2,
     }
@@ -190,6 +203,14 @@ def get_target_module_name(full_module_name: str, target_modules: Set[str]) -> s
 
 EMBEDDING_NAMES = ["embed_tokens", "lm_head"]
 ROW_PARALLELISM_LINEAR_LORA_NAMES = ["o_proj", "down_proj", "down_proj_moe"]
+REPLICATED_LINEAR_LORA_NAMES = [
+    "fused_qkv_a_proj_with_mqa",
+    "q_a_proj",
+    "kv_a_proj_with_mqa",
+    "wk",
+    "wq_b",
+    "weights_proj",
+]
 
 # Normalized module names that the LoRA system fully supports
 # (i.e. get_hidden_dim, init_buffers, and init_lora_modules can handle them).
@@ -201,8 +222,31 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "down_proj",
         "embed_tokens",
         "lm_head",
+        "fused_qkv_a_proj_with_mqa",
+        "q_b_proj",
+        "kv_b_proj",
+        "wk",
+        "wq_b",
+        "weights_proj",
     }
 )
+
+
+def find_lora_target_module(
+    base_model: nn.Module,
+    module_name: str,
+    layer_idx: int,
+) -> Optional[nn.Module]:
+    """Find a concrete target module in a transformer layer by suffix."""
+
+    layer_marker = f".layers.{layer_idx}."
+    for full_name, module in base_model.named_modules():
+        normalized_name = f".{full_name}."
+        if layer_marker not in normalized_name:
+            continue
+        if full_name.split(".")[-1] == module_name:
+            return module
+    return None
 
 
 def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:

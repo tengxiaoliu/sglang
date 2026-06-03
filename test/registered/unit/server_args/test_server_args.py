@@ -34,6 +34,73 @@ class TestPrepareServerArgs(CustomTestCase):
         )
 
 
+class TestLoRASpeculativeArgs(unittest.TestCase):
+    def test_single_lora_allows_eagle_speculative_decoding(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_lora=True,
+            lora_paths=["adapter=/tmp/adapter"],
+            max_loras_per_batch=1,
+            speculative_algorithm="EAGLE",
+        )
+
+        server_args.check_lora_server_args()
+
+        self.assertEqual(len(server_args.lora_paths), 1)
+        self.assertEqual(server_args.lora_paths[0].lora_name, "adapter")
+
+    def test_single_lora_allows_nextn_before_normalization(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_lora=True,
+            lora_paths=["adapter=/tmp/adapter"],
+            max_loras_per_batch=1,
+            speculative_algorithm="NEXTN",
+        )
+
+        server_args.check_lora_server_args()
+
+        self.assertEqual(len(server_args.lora_paths), 1)
+
+    def test_multi_lora_rejects_eagle_speculative_decoding(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_lora=True,
+            lora_paths=["a=/tmp/a", "b=/tmp/b"],
+            max_loras_per_batch=2,
+            speculative_algorithm="EAGLE",
+        )
+
+        with self.assertRaisesRegex(ValueError, "fixed single-adapter mode"):
+            server_args.check_lora_server_args()
+
+    def test_lora_still_allows_ngram_speculative_decoding(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_lora=True,
+            lora_paths=["a=/tmp/a", "b=/tmp/b"],
+            max_loras_per_batch=2,
+            speculative_algorithm="NGRAM",
+        )
+
+        server_args.check_lora_server_args()
+
+        self.assertEqual(len(server_args.lora_paths), 2)
+
+    def test_lora_rejects_multi_layer_eagle_speculative_decoding(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_lora=True,
+            lora_paths=["adapter=/tmp/adapter"],
+            max_loras_per_batch=1,
+            speculative_algorithm="EAGLE",
+            enable_multi_layer_eagle=True,
+        )
+
+        with self.assertRaisesRegex(ValueError, "fixed single-adapter mode"):
+            server_args.check_lora_server_args()
+
+
 class TestLoadBalanceMethod(unittest.TestCase):
     def test_non_pd_defaults_to_round_robin(self):
         server_args = ServerArgs(model_path="dummy", disaggregation_mode="null")

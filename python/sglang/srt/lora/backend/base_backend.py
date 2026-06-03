@@ -121,6 +121,23 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         """
         pass
 
+    def run_stacked_lora(
+        self,
+        x: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run LoRA for a stacked projection with arbitrary output slices.
+
+        Args:
+            x: input matrix with shape (s, input_dim).
+            lora_a: stacked LoRA A weights with shape (num_lora, num_slices * r, input_dim).
+            lora_b: stacked LoRA B weights with shape (num_lora, output_dim, r).
+        """
+        pass
+
     def run_gate_up_lora(
         self,
         x: torch.Tensor,
