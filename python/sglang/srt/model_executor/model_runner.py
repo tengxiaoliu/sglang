@@ -872,7 +872,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if self.device == "cuda" or self.device == "musa":
             self.init_cublas()
             self.init_attention_backend()
-            self.kernel_warmup()
+            # Kernel warmup / flashinfer autotune is part of the Runner
+            # lifecycle now (BaseRunner.warmup -> ModelRunner.kernel_warmup,
+            # run-once): the cuda-graph runners warm up from capture() and the
+            # eager runner warms up on its first execute(). No init_backends
+            # warmup call — there is no eager fallback here.
             self._pre_initialize_flashinfer_allreduce_workspace()
             if not disable_cuda_graph:
                 self.init_decode_cuda_graph()
@@ -2426,7 +2430,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         return attn_backend_wrapper(self, full_attention_backend)
 
     def kernel_warmup(self):
-        """Warmup and tune kernels before cuda graph capture."""
+        """Warm up + autotune kernels once, before cuda graph capture.
+
+        Part of the Runner lifecycle: BaseRunner.warmup() delegates here. The
+        cuda-graph runners call it from capture() so the autotune runs right
+        before capture; the eager runner calls it on its first execute(). Run-
+        once via _kernel_warmed_up so whichever runner runs first does the
+        warmup and the rest are no-ops.
+        """
+        if getattr(self, "_kernel_warmed_up", False):
+            return
+        self._kernel_warmed_up = True
+
         if self.device != "cuda":
             return
 

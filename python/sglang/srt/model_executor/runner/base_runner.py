@@ -20,9 +20,10 @@ Two kinds of runner subclass this:
   - ``EagerRunner`` (upcoming) — no capture; runs ``model.forward`` live each
     iteration over one static batch.
 
-``BaseRunner`` holds only what both share: the shared ``__init__`` and the
-abstract per-iteration entry points (``can_run_graph`` dispatch gate,
-``load_batch`` copy-into-static, ``execute`` run). All capture/shape machinery
+``BaseRunner`` holds only what both share: the shared ``__init__``, the run-once
+kernel ``warmup()`` (flashinfer autotune + PP-DeepGEMM warmup), and the abstract
+per-iteration entry points (``can_run_graph`` dispatch gate, ``load_batch``
+copy-into-static, ``execute`` run). All capture/shape machinery
 (``capture`` / ``capture_prepare`` / ``capture_one_shape`` / bucket padding / the
 graph-only ``ExecutionBackend``) lives on ``BaseCudaGraphRunner``.
 """
@@ -55,6 +56,9 @@ class BaseRunner(ABC):
       - can_run_graph(forward_batch) — should forward_batch go through cuda
         graph replay (vs eager fallback)? Dispatch gate; the eager runner
         always returns True.
+      - warmup() — one-time kernel warmup / flashinfer autotune, run once
+        across whichever runners exist (decode + prefill cuda-graph runners,
+        or the eager runner).
       - load_batch(forward_batch, ...) — copy the live fb into the runner's
         static buffers and refresh dynamic attention metadata.
       - execute(forward_batch, ...) — run one batch (graph replay for the
@@ -71,6 +75,18 @@ class BaseRunner(ABC):
         self.attn_tp_size = get_attention_tp_size()
         self.attn_tp_rank = get_attention_tp_rank()
         self.tbo_plugin = TboCudaGraphRunnerPlugin()
+
+    def warmup(self) -> None:
+        """Warm up + autotune kernels once — part of the Runner lifecycle.
+
+        Shared by every runner: the cuda-graph runners call this from capture()
+        (so the autotune runs right before the graph it tunes), and the eager
+        runner calls it on its first execute() (no capture step). Run-once
+        across whichever runners exist via the _kernel_warmed_up flag on the
+        shared ModelRunner: whoever runs first does the warmup; the rest no-op.
+        The logic lives on ModelRunner (it uses _dummy_run / _flashinfer_autotune).
+        """
+        self.model_runner.kernel_warmup()
 
     @abstractmethod
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool: ...
