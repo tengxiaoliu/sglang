@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
@@ -85,8 +85,31 @@ class BaseRunner(ABC):
         across whichever runners exist via the _kernel_warmed_up flag on the
         shared ModelRunner: whoever runs first does the warmup; the rest no-op.
         The logic lives on ModelRunner (it uses _dummy_run / _flashinfer_autotune).
+
+        The flashinfer-autotune dummy forward reuses this runner's already-
+        allocated static decode buffers (via _autotune_buffers) instead of
+        allocating a throwaway set; runners with no reusable decode buffers (the
+        prefill cuda-graph runner, the eager runner) return (None, None) and
+        kernel_warmup falls back to a freshly-allocated dummy set.
         """
-        self.model_runner.kernel_warmup()
+        buffers, batch_size = self._autotune_buffers()
+        self.model_runner.kernel_warmup(
+            autotune_buffers=buffers, autotune_batch_size=batch_size
+        )
+
+    def _autotune_buffers(self) -> Tuple[Optional[Any], Optional[int]]:
+        """Static decode buffers + max captured bs for warmup() to hand the
+        flashinfer-autotune dummy forward, so it reuses this runner's already-
+        allocated buffers instead of allocating a throwaway set.
+
+        Returns (None, None) by default. Only the decode runner overrides this:
+        its buffers carry every field the dummy decode forward reads. Prefill
+        buffers deliberately do not (no seq_lens / req_pool_indices / logits
+        buffer), and the eager runner's grow-on-demand buffers are not sized to
+        a single captured bs, so both fall back to a dummy decode set allocated
+        in kernel_warmup.
+        """
+        return None, None
 
     @abstractmethod
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool: ...
